@@ -1,0 +1,49 @@
+#!/bin/bash
+
+function help {
+  echo "usage: postgres [start|stop|down]"
+}
+
+# display help if asked
+if [[ "$1" == "--help" || "$1" == "" ]]; then
+  help
+  exit 0
+fi
+
+colima start --vm-type=vz --vz-rosetta -c 4 -m 4
+
+case "$1" in
+start)
+  if docker ps -a --format '{{.Names}}' | grep -wq "^postgres$"; then
+    docker start postgres
+  else
+    docker run -d \
+      --name postgres \
+      -e POSTGRES_PASSWORD=postgrespw \
+      -e POSTGRES_DB=main_db \
+      -e POSTGRES_USER=postgres \
+      -p 5432:5432 \
+      -v postgresql-data:/var/lib/postgresql/data \
+      timescale/timescaledb:latest-pg16
+  fi
+  ;;
+stop)
+  if docker ps -a --format '{{.Names}}' | grep -wq "^postgres$"; then
+    docker stop postgres
+  else
+    echo "postgres container does not exist."
+  fi
+  ;;
+down)
+  # Delete the container if it exists
+  if docker ps -a --format '{{.Names}}' | grep -wq "^postgres$"; then
+    docker rm -f postgres
+  else
+    echo "postgres container does not exist."
+  fi
+  ;;
+*)
+  help
+  exit 1
+  ;;
+esac

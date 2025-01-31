@@ -1,0 +1,4 @@
+config/git.config        -> ~/.gitconfig
+config/git.perso.config  -> ~/git/perso/.gitconfig
+config/git.nexans.config -> ~/git/nexans/.gitconfig
+config/git.viseo.config  -> ~/git/viseo/.gitconfig

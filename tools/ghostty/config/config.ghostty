@@ -1,0 +1,10 @@
+language = en
+font-family = "FiraCode Nerd Font"
+font-size = 10
+background = "#282a36"
+window-padding-x = 10
+window-padding-y = 10
+window-width = 180
+window-height = 55
+window-position-x = 280
+window-position-y = 100

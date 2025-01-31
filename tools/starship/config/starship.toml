@@ -1,0 +1,53 @@
+# Get editor completions based on the config schema
+"$schema" = 'https://starship.rs/config-schema.json'
+
+format = '''
+$directory$git_branch$git_state$git_commit$git_status$nodejs$dotnet
+$character
+'''
+
+right_format = '''
+$cmd_duration
+'''
+
+[character]
+success_symbol = '[#](bold green)'
+error_symbol = '[✖](bold red)'
+
+[directory]
+style = 'fg:bold cyan'
+read_only_style = 'fg:bold yellow'
+format = '[  $path]($style)[$read_only]($read_only_style) '
+
+[git_branch]
+format = '[on](bold white dimmed) [$symbol$branch(:$remote_branch)]($style) '
+
+[git_commit]
+style = 'bold purple'
+format = '[on](bold white dimmed) [ $hash$tag]($style) [\(detached\)](bold white dimmed) '
+
+[git_status]
+ahead = '[(⇡ $count )](cyan)'
+behind = '[(⇣ $count )](red)'
+diverged = '[(⇕ )](red)'
+conflicted = '[(✘ $count )](red)'
+stashed = '[( $count )](yellow)'
+deleted = '[( $count )](red)'
+renamed = '[( $count )](yellow)'
+modified = '[( $count )](yellow)'
+staged = '[( $count )](green)'
+untracked = '[( $count )](bold white dimmed)'
+format = '$ahead_behind($all_status)'
+
+[nodejs]
+symbol = 'Node '
+format = '[using](bold white dimmed) [$symbol($version )]($style)'
+
+[dotnet]
+detect_extensions = ['csproj', 'fsproj', 'xproj', 'sln']
+symbol = '.Net '
+format = '[using](bold white dimmed) [$symbol($version )(🎯 $tfm )]($style)'
+
+[cmd_duration]
+min_time = 0
+format = '[took $duration](bold white dimmed)'

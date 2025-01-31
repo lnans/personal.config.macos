@@ -1,0 +1,11 @@
+{
+    "auths": {},
+    "credsStore": "osxkeychain",
+    "currentContext": "colima",
+    "cliPluginsExtraDirs": [
+        "/opt/homebrew/lib/docker/cli-plugins"
+    ],
+    "aliases": {
+        "builder": "buildx"
+    }
+}

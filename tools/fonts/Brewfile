@@ -1,0 +1,4 @@
+cask "font-hack-nerd-font"            # Hack Nerd Font
+cask "font-jetbrains-mono"            # JetBrains Mono
+cask "font-jetbrains-mono-nerd-font"  # JetBrains Mono Nerd Font
+cask "font-roboto"                    # Roboto

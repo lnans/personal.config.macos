@@ -1,0 +1,570 @@
+#!/bin/zsh
+# Interactive helper for Android emulators: create, run, delete devices and
+# clean up the SDK packages no device uses.
+#
+# Every device uses a Google Play system image and boots with the Mac's
+# keyboard layout applied to the emulator's hardware keyboard.
+
+setopt extended_glob
+
+SELF="${0:A}"
+SCRIPT_DIR="${SELF:h}"
+# Prebuilt APK with the Mac keyboard layouts ("French (Mac)") and the
+# on-device helper class local.mackeyboard.KeyboardLayout.
+KEYBOARD_APK="$SCRIPT_DIR/../keyboard/mac-keyboard.apk"
+KEYBOARD_PKG="local.mackeyboard"
+DEVICE_APK="/data/local/tmp/mac-keyboard.apk"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/android-helper"
+
+export ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+AVD_HOME="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
+STUDIO_JBR="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+
+# sdkmanager/avdmanager need a JVM; reuse the one bundled with Android Studio.
+if [[ -z "${JAVA_HOME:-}" || ! -x "${JAVA_HOME:-}/bin/java" ]] && [[ -x "$STUDIO_JBR/bin/java" ]]; then
+  export JAVA_HOME="$STUDIO_JBR"
+fi
+
+# Google's Android CLI (`android sdk ...`) replaces the deprecated sdkmanager.
+# Called by full path: this script is also named `android`.
+ANDROID_CLI="$ANDROID_HOME/cmdline-tools/latest/bin/android"
+SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+AVDMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
+EMULATOR="$ANDROID_HOME/emulator/emulator"
+ADB="$ANDROID_HOME/platform-tools/adb"
+
+case "$(uname -m)" in
+  arm64) ABI="arm64-v8a" ;;
+  *) ABI="x86_64" ;;
+esac
+
+ACTION_CREATE="  Create a device"
+ACTION_CLEANUP="  Clean up SDK packages"
+ACTION_QUIT="  Quit"
+ACTION_RUN="  Run"
+ACTION_COLD="  Cold boot"
+ACTION_DELETE="  Delete"
+ACTION_BACK="  Back"
+
+# --- helpers ----------------------------------------------------------------
+
+pause() {
+  print
+  read -k 1 -s "?[Press any key to continue]"
+  clear
+}
+
+die() {
+  gum log --level error "$@"
+  exit 1
+}
+
+check_sdk() {
+  [[ -x "$ANDROID_CLI" || -x "$SDKMANAGER" ]] || die "Android SDK command-line tools not found in $ANDROID_HOME." \
+    "Open Android Studio > Settings > Android SDK > SDK Tools and install 'Android SDK Command-line Tools (latest)'."
+  [[ -n "${JAVA_HOME:-}" ]] || die "No Java runtime found (install Android Studio or set JAVA_HOME)."
+}
+
+# Installs the packages every device needs (emulator + adb), once.
+ensure_base_packages() {
+  local missing=()
+  [[ -x "$EMULATOR" ]] || missing+=("emulator")
+  [[ -x "$ADB" ]] || missing+=("platform-tools")
+  (( ${#missing} )) || return 0
+  sdk_install "${missing[@]}"
+}
+
+# --- SDK packages (Android CLI, or sdkmanager on older command-line tools) ---
+# Both print the same table; package paths use "/" (sdkmanager also takes ";").
+
+sdk_list_installed() {
+  if [[ -x "$ANDROID_CLI" ]]; then
+    "$ANDROID_CLI" sdk list 2>/dev/null
+  else
+    "$SDKMANAGER" --list_installed 2>/dev/null
+  fi
+}
+
+# Installed and available packages, betas and canaries included.
+sdk_list_all() {
+  if [[ -x "$ANDROID_CLI" ]]; then
+    "$ANDROID_CLI" sdk list --all --canary 2>/dev/null
+  else
+    "$SDKMANAGER" --list --channel=3 2>/dev/null
+  fi
+}
+
+sdk_install() {
+  if [[ -x "$ANDROID_CLI" ]]; then
+    "$ANDROID_CLI" sdk install --canary "$@"
+  else
+    yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+    "$SDKMANAGER" --channel=3 --install "${@//\//;}"
+  fi
+}
+
+sdk_remove() {
+  if [[ -x "$ANDROID_CLI" ]]; then
+    "$ANDROID_CLI" sdk remove "$@"
+  else
+    "$SDKMANAGER" --uninstall "${@//\//;}"
+  fi
+}
+
+# Sets key=value in an AVD config.ini, replacing any existing value.
+set_config() {
+  local file="$1" key="$2" value="$3"
+  if grep -qE "^${key//./\\.} *=" "$file"; then
+    sed -i '' -E "s|^${key//./\\.} *=.*|$key=$value|" "$file"
+  else
+    print -r -- "$key=$value" >>"$file"
+  fi
+}
+
+get_config() {
+  sed -nE "s|^${2//./\\.} *= *(.*)|\1|p" "$1" | head -1
+}
+
+# Human name for an image folder: android-36 -> "Android 16 (API 36)".
+image_label() {
+  local image="$1" platform tag version api name extra=""
+  platform="${${image#system-images/}%%/*}"   # android-36.1, android-34-ext12, android-CANARY
+  tag="${${image%/*}##*/}"                    # google_apis_playstore[_ps16k]
+  version="${platform#android-}"
+  api="${version%%[^0-9]*}"
+
+  case "$api" in
+    28) name="Android 9" ;;
+    29) name="Android 10" ;;
+    30) name="Android 11" ;;
+    31) name="Android 12" ;;
+    32) name="Android 12L" ;;
+    <33->) name="Android $((api - 20))" ;;
+    *) name="Android ${version}" ;;
+  esac
+
+  [[ "$version" == *-ext* ]] && extra+=" ext${version##*-ext}"
+  [[ "$version" == *beta* ]] && extra+=" beta"
+  [[ "$tag" == *_ps16k ]] && extra+=" · 16 KB pages"
+
+  if [[ "$version" == (#i)canary ]]; then
+    print -r -- "Android Canary (latest)$extra"
+  elif [[ "$version" == (#i)canary-* ]]; then
+    print -r -- "Android Canary (${version#*-})$extra"
+  else
+    print -r -- "$name (API ${version%%-*})$extra"
+  fi
+}
+
+# Sorts image folders: newest API first; for one API, the stable image, then
+# 16 KB pages, SDK extensions and betas; canaries last.
+sort_images() {
+  awk -F/ '{
+    v = $2; sub(/^android-/, "", v)
+    if (tolower(v) ~ /^canary/) { print "0\t0\t9\t" v "\t" $0; next }
+    split(v, parts, "-"); api = parts[1]; major = api; minor = 0
+    if (index(api, ".")) { major = substr(api, 1, index(api, ".") - 1); minor = substr(api, index(api, ".") + 1) }
+    kind = (v ~ /beta/) ? 3 : (v ~ /ext/) ? 2 : ($3 ~ /_ps16k$/) ? 1 : 0
+    print major "\t" minor "\t" kind "\t" v "\t" $0
+  }' | sort -t$'\t' -k1,1nr -k2,2nr -k3,3n -k4,4Vr | cut -f5
+}
+
+# --- devices ----------------------------------------------------------------
+
+# Prints the names of the existing AVDs.
+list_avds() {
+  local ini
+  for ini in "$AVD_HOME"/*.ini(N); do
+    print -r -- "${ini:t:r}"
+  done
+}
+
+avd_dir() {
+  local dir # not "path": zsh ties $path to $PATH
+  dir="$(sed -nE 's/^path=(.*)/\1/p' "$AVD_HOME/$1.ini" 2>/dev/null | head -1)"
+  print -r -- "${dir:-$AVD_HOME/$1.avd}"
+}
+
+# Prints the adb serial of the running emulator for the given AVD, if any.
+running_serial() {
+  local serial name
+  [[ -x "$ADB" ]] || return 0
+  for serial in ${(f)"$("$ADB" devices 2>/dev/null | awk '/^emulator-/ {print $1}')"}; do
+    name="$("$ADB" -s "$serial" emu avd name 2>/dev/null | head -1 | tr -d '\r')"
+    [[ "$name" == "$1" ]] && { print -r -- "$serial"; return 0; }
+  done
+}
+
+free_port() {
+  local port
+  for port in {5554..5680..2}; do
+    nc -z 127.0.0.1 "$port" 2>/dev/null || { print -r -- "$port"; return 0; }
+  done
+  die "No free emulator port found."
+}
+
+# Waits until Android finished booting (called through gum spin).
+wait_boot() {
+  local serial="$1" pid="$2" i
+  for i in {1..240}; do
+    kill -0 "$pid" 2>/dev/null || return 1
+    [[ "$("$ADB" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == "1" ]] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+run_avd() {
+  local name="$1" cold="${2:-}" serial port log pid
+  local -a flags
+
+  serial="$(running_serial "$name")"
+  if [[ -z "$serial" ]]; then
+    port="$(free_port)"
+    serial="emulator-$port"
+    log="$CACHE_DIR/$name.log"
+    mkdir -p "$CACHE_DIR"
+    "$ADB" start-server >/dev/null 2>&1
+
+    # -use-keycode-forwarding sends the physical key positions to Android, which
+    # then applies the layout set below (otherwise accents like é are lost).
+    flags=(-port "$port" -use-keycode-forwarding -no-boot-anim -feature -Vulkan)
+    [[ -n "$cold" ]] && flags+=(-no-snapshot-load)
+
+    nohup "$EMULATOR" "@$name" "${flags[@]}" >"$log" 2>&1 &!
+    pid=$!
+
+    if ! gum spin --title "Booting $name..." -- "$SELF" __wait-boot "$serial" "$pid"; then
+      gum log --level error "$name failed to boot. Last lines of $log:"
+      tail -n 15 "$log"
+      return 1
+    fi
+  fi
+
+  apply_keyboard_layout "$serial" || true
+  gum log --level info "$name is running ($serial)."
+}
+
+create_avd() {
+  local images choice image name device config
+  local -a options
+
+  images="$(gum spin --title "Loading available Google Play images..." --show-output -- \
+    "$SELF" __sdk-list-all)" || die "Could not list SDK packages."
+
+  # Every phone Google Play image for this CPU, newest first, installed ones flagged.
+  options=()
+  for image in ${(f)"$(print -r -- "$images" | awk '{print $1}' | tr ';' '/' \
+    | grep -E "^system-images/android-[^/]+/google_apis_playstore(_ps16k)?/$ABI$" | sort -u | sort_images)"}; do
+    if [[ -d "$ANDROID_HOME/$image" ]]; then
+      options+=("$(image_label "$image") · installed|$image")
+    else
+      options+=("$(image_label "$image")|$image")
+    fi
+  done
+  (( ${#options} )) || die "No Google Play image found for $ABI."
+
+  image="$(gum choose --height 20 --label-delimiter "|" --header "Android version (Google Play):" "${options[@]}")" || return 0
+  [[ -n "$image" ]] || return 0
+
+  local version="${${image#system-images/android-}%%/*}"
+  name="$(gum input --header "Device name:" --value "Pixel_API_${version//[^A-Za-z0-9]/_}" --char-limit 40)" || return 0
+  name="${name//[^A-Za-z0-9._-]/_}"
+  [[ -n "$name" ]] || return 0
+  [[ -e "$AVD_HOME/$name.ini" ]] && { gum log --level error "A device named $name already exists."; return 1; }
+
+  if [[ ! -d "$ANDROID_HOME/$image" ]]; then
+    sdk_install "$image" || return 1
+  fi
+
+  # Newest regular Pixel phone profile (pixel_10, pixel_9, ...).
+  device="$("$AVDMANAGER" list device -c 2>/dev/null | grep -E '^pixel_[0-9]+$' | sort -t_ -k2 -n | tail -1)"
+
+  print no | "$AVDMANAGER" create avd --name "$name" --package "${image//\//;}" \
+    --device "${device:-pixel}" >/dev/null || return 1
+
+  config="$(avd_dir "$name")/config.ini"
+  set_config "$config" PlayStore.enabled true
+  set_config "$config" hw.keyboard yes
+  set_config "$config" hw.ramSize 4096
+  set_config "$config" hw.cpu.ncore 4
+  set_config "$config" hw.gpu.enabled yes
+  set_config "$config" hw.gpu.mode host
+  set_config "$config" disk.dataPartition.size 8G
+  set_config "$config" fastboot.forceColdBoot no
+
+  gum log --level info "Created $name ($(image_label "$image"), ${device:-pixel})."
+
+  gum confirm "Start $name now?" && run_avd "$name"
+}
+
+delete_avd() {
+  local name="$1" serial
+  gum confirm "Delete $name and all its data?" --default=false || return 0
+
+  serial="$(running_serial "$name")"
+  if [[ -n "$serial" ]]; then
+    "$ADB" -s "$serial" emu kill >/dev/null 2>&1 || true
+    gum spin --title "Stopping $name..." -- "$SELF" __wait-stopped "$serial"
+  fi
+
+  "$AVDMANAGER" delete avd --name "$name" >/dev/null 2>&1 || {
+    # avdmanager refuses some AVDs it did not create; remove the files directly.
+    rm -rf -- "$(avd_dir "$name")" "$AVD_HOME/$name.ini"
+  }
+  gum log --level info "Deleted $name."
+}
+
+wait_stopped() {
+  local i
+  for i in {1..30}; do
+    "$ADB" devices 2>/dev/null | grep -q "^$1[[:space:]]" || return 0
+    sleep 1
+  done
+}
+
+# --- keyboard ---------------------------------------------------------------
+
+# Prints the macOS keyboard layout name currently in use (e.g. "French").
+mac_keyboard_layout() {
+  local id
+  id="$(defaults read com.apple.HIToolbox AppleCurrentKeyboardLayoutInputSourceID 2>/dev/null)" || id=""
+  if [[ -n "$id" ]]; then
+    print -r -- "${id#com.apple.keylayout.}"
+    return 0
+  fi
+  local key
+  for key in AppleSelectedInputSources AppleEnabledInputSources; do
+    id="$(defaults read com.apple.HIToolbox "$key" 2>/dev/null \
+      | sed -nE 's/.*"KeyboardLayout Name" = "?([^";]*)"?;.*/\1/p' | head -1)"
+    [[ -n "$id" ]] && { print -r -- "$id"; return 0; }
+  done
+  print -r -- "US"
+}
+
+# Maps a macOS layout name to an Android keyboard_layout_<name>.
+android_layout_for() {
+  local mac="${(L)1}"
+  mac="${mac//[ _]/-}"
+  case "$mac" in
+    french|french-numerical|french---numerical) print french_mac ;; # from mac-keyboard.apk
+    french-pc) print french ;;
+    belgian) print belgian ;;
+    swiss-french) print swiss_french ;;
+    swiss-german) print swiss_german ;;
+    canadian*|canadian-french-*) print french_ca ;;
+    german|german-standard|german---standard|austrian) print german ;;
+    british|british-pc|irish) print english_uk ;;
+    us-international-pc|usinternational-pc|us-international---pc) print english_us_intl ;;
+    dvorak*) print english_us_dvorak ;;
+    colemak) print english_us_colemak ;;
+    spanish|spanish-iso|spanish---iso) print spanish ;;
+    latin-american|latinamerican) print spanish_latin ;;
+    italian*) print italian ;;
+    portuguese) print portuguese ;;
+    brazilian*) print brazilian ;;
+    polish*) print polish ;;
+    russian*) print russian ;;
+    turkish-f) print turkish_f ;;
+    turkish*) print turkish ;;
+    czech-qwerty) print czech_qwerty ;;
+    slovak-qwerty) print slovak_qwerty ;;
+    swedish*) print swedish ;;
+    serbian-latin) print serbian_latin ;;
+    serbian) print serbian_cyrillic ;;
+    abc|us|us-extended|abc-extended|abc-*) print english_us ;;
+    *) print -r -- "${mac//-/_}" ;;
+  esac
+}
+
+# Language of the on-screen keyboard (Gboard) matching an Android layout;
+# empty keeps Gboard's default (English QWERTY).
+ime_language_for() {
+  case "$1" in
+    french|french_mac) print fr-FR ;;
+    belgian) print fr-BE ;;
+    swiss_french) print fr-CH ;;
+    swiss_german) print de-CH ;;
+    french_ca) print fr-CA ;;
+    german) print de-DE ;;
+    english_uk) print en-GB ;;
+    spanish) print es-ES ;;
+    spanish_latin) print es-419 ;;
+    italian) print it-IT ;;
+    portuguese) print pt-PT ;;
+    brazilian) print pt-BR ;;
+    polish) print pl-PL ;;
+    turkish|turkish_f) print tr-TR ;;
+  esac
+}
+
+# Runs the on-device helper shipped in mac-keyboard.apk.
+device_helper() {
+  local serial="$1"; shift
+  "$ADB" -s "$serial" shell "CLASSPATH=$DEVICE_APK app_process / $KEYBOARD_PKG.KeyboardLayout $*" 2>&1 | tr -d '\r'
+  return ${pipestatus[1]}
+}
+
+# Installs mac-keyboard.apk (extra layouts + helper) when missing or outdated.
+ensure_keyboard_app() {
+  local serial="$1" local_sum device_sum
+  local_sum="$(shasum -a 256 "$KEYBOARD_APK" | awk '{print $1}')"
+  device_sum="$("$ADB" -s "$serial" shell "sha256sum $DEVICE_APK 2>/dev/null" | awk '{print $1}')"
+
+  if [[ "$local_sum" == "$device_sum" ]] && "$ADB" -s "$serial" shell pm path "$KEYBOARD_PKG" 2>/dev/null | grep -q package:; then
+    return 0
+  fi
+
+  "$ADB" -s "$serial" push "$KEYBOARD_APK" "$DEVICE_APK" >/dev/null 2>&1 || return 1
+  # Each rebuild is signed with a new key: reinstall when the update is refused.
+  "$ADB" -s "$serial" shell pm install -r "$DEVICE_APK" 2>&1 | grep -q Success && return 0
+  "$ADB" -s "$serial" uninstall "$KEYBOARD_PKG" >/dev/null 2>&1
+  "$ADB" -s "$serial" shell pm install "$DEVICE_APK" 2>&1 | grep -q Success
+}
+
+# Makes the emulator keyboard behave like the Mac one:
+#  - hardware keys: Android physical keyboard layout matching the Mac layout;
+#  - on-screen keyboard: Gboard switched to the same language/layout (AZERTY...).
+apply_keyboard_layout() {
+  local serial="$1" mac layout language ime out hash i
+  mac="$(mac_keyboard_layout)"
+  layout="$(android_layout_for "$mac")"
+
+  if ! ensure_keyboard_app "$serial"; then
+    gum log --level warn "Could not install the keyboard helper app." \
+      "Set the layout by hand: Settings > System > Keyboard > Physical keyboard."
+    return 1
+  fi
+
+  if out="$(device_helper "$serial" set "$layout")"; then
+    gum log --level info "Keyboard layout: $mac → $layout"
+  else
+    gum log --level warn "Could not set keyboard layout '$layout' (Mac: $mac): $out"
+  fi
+
+  language="$(ime_language_for "$layout")"
+  [[ -n "$language" ]] || return 0
+  ime="$("$ADB" -s "$serial" shell settings get secure default_input_method | tr -d '\r')"
+  [[ -n "$ime" && "$ime" != null ]] || return 0
+
+  # Gboard only offers the languages of the system; adding it as a secondary
+  # system language keeps the UI language unchanged.
+  device_helper "$serial" locale-add "$language" >/dev/null || true
+  for i in {1..20}; do
+    hash="$(device_helper "$serial" ime-subtype "$ime" "$language")" && break
+    hash=""
+    sleep 1
+  done
+
+  if [[ -n "$hash" ]]; then
+    "$ADB" -s "$serial" shell "settings put secure selected_input_method_subtype $hash"
+    gum log --level info "On-screen keyboard: $language"
+  else
+    gum log --level warn "On-screen keyboard has no $language layout; switch it with the globe key."
+  fi
+}
+
+# --- cleanup ----------------------------------------------------------------
+
+cleanup_packages() {
+  local installed pkg size label used_images
+  local -a options preselected chosen used
+
+  installed="$(gum spin --title "Loading installed packages..." --show-output -- \
+    "$SELF" __sdk-list-installed)" || die "Could not list installed SDK packages."
+
+  # System images referenced by the existing devices.
+  used=()
+  for pkg in ${(f)"$(list_avds)"}; do
+    used_images="$(get_config "$(avd_dir "$pkg")/config.ini" image.sysdir.1)"
+    [[ -n "$used_images" ]] && used+=("${used_images%/}")
+  done
+
+  options=()
+  preselected=()
+  for pkg in ${(f)"$(print -r -- "$installed" | awk 'NR > 1 && NF && $1 !~ /^(Path|-+|Installed|Available)/ {print $1}' | tr ';' '/')"}; do
+    case "$pkg" in
+      emulator|platform-tools|cmdline-tools/*) continue ;; # needed by this helper
+    esac
+    (( ${used[(Ie)$pkg]} )) && continue                   # used by a device
+
+    size="$(du -sh "$ANDROID_HOME/$pkg" 2>/dev/null | awk '{print $1}')"
+    label="$pkg (${size:-?})"
+    options+=("$label")
+    # Emulator-only packages nobody uses are selected by default; build tools
+    # (build-tools, ndk, cmake, platforms, sources) are only removed on demand.
+    [[ "$pkg" == system-images/* ]] && preselected+=("$label")
+  done
+
+  if (( ! ${#options} )); then
+    gum log --level info "Nothing to clean up: every package is used by a device or required."
+    return 0
+  fi
+
+  chosen=(${(f)"$(gum choose --no-limit --height 20 \
+    --header "Packages not used by any device (space to toggle, enter to confirm):" \
+    --selected "${(j:,:)preselected}" "${options[@]}")"}) || return 0
+  (( ${#chosen} )) || return 0
+
+  local -a ids=()
+  for label in "${chosen[@]}"; do
+    ids+=("${label%% *}")
+  done
+
+  print -rl -- "${chosen[@]}"
+  gum confirm "Uninstall these ${#ids} package(s)?" --default=false || return 0
+  sdk_remove "${ids[@]}"
+}
+
+# --- menus ------------------------------------------------------------------
+
+main_menu() {
+  local name serial choice
+  local -a options
+
+  while true; do
+    options=()
+    for name in ${(f)"$(list_avds)"}; do
+      serial="$(running_serial "$name")"
+      if [[ -n "$serial" ]]; then
+        options+=("● $name (running)|$name")
+      else
+        options+=("○ $name|$name")
+      fi
+    done
+
+    choice="$(gum choose --label-delimiter "|" --header "Android emulators:" \
+      "${options[@]}" "$ACTION_CREATE|create" "$ACTION_CLEANUP|cleanup" "$ACTION_QUIT|quit")" || exit 0
+
+    case "$choice" in
+      ""|quit) exit 0 ;;
+      create) create_avd; pause ;;
+      cleanup) cleanup_packages; pause ;;
+      *) device_menu "$choice" ;;
+    esac
+  done
+}
+
+device_menu() {
+  local name="$1" choice
+  choice="$(gum choose --header "$name:" "$ACTION_RUN" "$ACTION_COLD" "$ACTION_DELETE" "$ACTION_BACK")" || return 0
+
+  case "$choice" in
+    "$ACTION_RUN") run_avd "$name"; pause ;;
+    "$ACTION_COLD") run_avd "$name" cold; pause ;;
+    "$ACTION_DELETE") delete_avd "$name"; pause ;;
+    *) clear ;;
+  esac
+}
+
+# Internal entry points used through `gum spin` (not meant to be called by hand).
+case "${1:-}" in
+  __wait-boot) shift; wait_boot "$@"; exit $? ;;
+  __wait-stopped) shift; wait_stopped "$@"; exit $? ;;
+  __sdk-list-all) sdk_list_all; exit $? ;;
+  __sdk-list-installed) sdk_list_installed; exit $? ;;
+esac
+
+check_sdk
+ensure_base_packages
+main_menu

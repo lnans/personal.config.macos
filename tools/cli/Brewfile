@@ -1,0 +1,17 @@
+brew "gum"          # gum (powers this installer)
+cask "azure-cli"    # Azure CLI
+brew "openjdk@17"   # OpenJDK 17
+brew "btop"         # btop
+brew "ncdu"         # ncdu
+brew "duf"          # duf
+brew "bat"          # bat
+brew "eza"          # eza
+brew "fzf"          # fzf
+brew "tlrc"         # tldr client
+brew "wget"         # wget
+brew "aria2"        # aria2
+brew "xcodes"       # xcodes
+brew "ripgrep"      # ripgrep
+brew "fd"           # fd
+brew "jq"           # jq
+brew "dockutil"     # dockutil

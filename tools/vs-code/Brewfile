@@ -1,0 +1,19 @@
+cask "visual-studio-code"  # VS Code
+cask "copilot-cli"         # Copilot CLI
+
+vscode "zhuangtongfa.material-theme"   # One Dark Pro Theme
+vscode "pkief.material-icon-theme"     # Material Icons
+vscode "pkief.material-product-icons"  # Material Product Icons
+vscode "esbenp.prettier-vscode"        # Prettier
+vscode "dbaeumer.vscode-eslint"        # ESLint
+vscode "mikestead.dotenv"              # DotEnv support
+vscode "ritwickdey.liveserver"         # LiveServer
+vscode "hashicorp.terraform"           # Terraform
+vscode "redhat.vscode-xml"             # XML support
+vscode "lokalise.i18n-ally"            # I18N Intellisense
+vscode "tamasfe.even-better-toml"      # TOML support
+vscode "unifiedjs.vscode-mdx"          # MDX support
+vscode "bradlc.vscode-tailwindcss"     # Tailwind CSS
+vscode "foxundermoon.shell-format"     # Shell Format
+vscode "eamodio.gitlens"               # GitLens
+vscode "ms-dotnettools.csdevkit"       # C# Dev Kit

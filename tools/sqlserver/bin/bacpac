@@ -1,0 +1,119 @@
+#!/bin/bash
+
+function throw_error {
+  echo "bacpac: $1. See 'bacpac --help'."
+  exit 1
+}
+
+# display help if asked
+if [[ "$1" == "--help" || "$1" == "" ]]; then
+  echo " "
+  echo "usage: bacpac [import|export] <db_name> [OPIONS]"
+  echo " "
+  echo "A custom command line to perform import/export MSSQL Database from/to *.bacpac file"
+  echo " "
+  echo "Options:"
+  echo -e '  -f, --file string   Bacpac file path [Required]'
+  echo -e '  -h, --host          Hostname of the SQL Server (default: localhost)'
+  echo -e '  -u, --user          User Id used for the connection (default: sa)'
+  echo -e '  -p, --password      User password used for the connection (default: SqlServer!1234)'
+  echo -e '  -az                 Use Azure AD authentication (runs az login then gets an access token)'
+  echo " "
+  exit 0
+fi
+
+# check bacpac command to use
+if [[ "$1" != "import" && "$1" != "export" ]]; then
+  throw_error "'$1' is not a bacpac command"
+fi
+command=$1
+shift
+
+# get db name to import/export
+if [[ "$1" == -* ]]; then
+  throw_error "'$1' is not a valid database name"
+fi
+if [ -z "$1" ]; then
+  throw_error "database name is required"
+fi
+db_name=$1
+shift
+
+# define default connection info
+# if no options is specified by the user
+# trying to connect to a local MSSQL server
+serverName="localhost"
+userId="sa"
+userPw="SqlServer!1234"
+use_az=false
+
+# read options commands
+while test $# -gt 0; do
+  case "$1" in
+  -f | --file)
+    if [[ "$2" == -* || "$2" == "" ]]; then
+      throw_error "option (-f|--file) require an argument"
+    fi
+    bacpac_file=$2
+    shift 2
+    ;;
+  -h | --host)
+    if [[ "$2" == -* || "$2" == "" ]]; then
+      throw_error "option (-h|--host) require an argument"
+    fi
+    serverName=$2
+    shift 2
+    ;;
+  -u | --user)
+    if [[ "$2" == -* || "$2" == "" ]]; then
+      throw_error "option (-u|--user) require an argument"
+    fi
+    userId=$2
+    shift 2
+    ;;
+  -p | --password)
+    if [[ "$2" == -* || "$2" == "" ]]; then
+      throw_error "option (-p|--password) require an argument"
+    fi
+    userPw=$2
+    shift 2
+    ;;
+  -az)
+    use_az=true
+    shift
+    ;;
+  esac
+done
+if [ -z "$bacpac_file" ]; then
+  if [[ "$command" == "export" ]]; then
+    bacpac_file="${db_name}.$(date '+%d.%m.%y-%H:%M').bacpac"
+  else
+    throw_error "no bacpac file specified witch option (-f|--file)"
+  fi
+fi
+
+# handle Azure AD authentication
+if [[ "$use_az" == true ]]; then
+  echo "bacpac: logging in to Azure..."
+  az login || throw_error "az login failed"
+  echo "bacpac: retrieving access token..."
+  az_token=$(az account get-access-token --resource https://database.windows.net/ --query accessToken -o tsv) || throw_error "failed to get Azure access token"
+fi
+
+# running sqlpackage
+if [[ "$command" == "export" ]]; then
+  if [[ "$use_az" == true ]]; then
+    sqlpackage /action:Export /ssn:$serverName /sdn:$db_name /tf:"$bacpac_file" /at:"$az_token" /stsc:False /sec:Optional
+  else
+    sqlpackage /action:Export /ssn:$serverName /sdn:$db_name /tf:"$bacpac_file" /su:$userId /sp:"$userPw" /stsc:False /sec:Optional
+  fi
+fi
+if [[ "$command" == "import" ]]; then
+  if [[ "$use_az" == true ]]; then
+    sqlpackage /action:Import /tsn:$serverName /tdn:$db_name /sf:"$bacpac_file" /at:"$az_token" /ttsc:False /tec:Optional
+  else
+    sqlpackage /action:Import /tsn:$serverName /tdn:$db_name /sf:"$bacpac_file" /tu:$userId /tp:"$userPw" /ttsc:False /tec:Optional
+  fi
+fi
+
+exit 0

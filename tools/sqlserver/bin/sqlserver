@@ -1,0 +1,50 @@
+#!/bin/bash
+
+function help {
+  echo "usage: sqlserver [start|stop|down]"
+}
+
+# display help if asked
+if [[ "$1" == "--help" || "$1" == "" ]]; then
+  help
+  exit 0
+fi
+
+colima start --vm-type=vz --vz-rosetta -c 4 -m 4
+
+case "$1" in
+start)
+  if docker ps -a --format '{{.Names}}' | grep -wq "^sqlserver$"; then
+    docker start sqlserver
+  else
+    docker run -d \
+      --name sqlserver \
+      --platform linux/amd64 \
+      -e MSSQL_SA_PASSWORD=SqlServer\!1234 \
+      -e ACCEPT_EULA=Y \
+      -e MSSQL_PID=Developer \
+      -p 1433:1433 \
+      -v mssql-data:/var/opt/mssql \
+      mcr.microsoft.com/mssql/server:2022-latest
+  fi
+  ;;
+stop)
+  if docker ps -a --format '{{.Names}}' | grep -wq "^sqlserver$"; then
+    docker stop sqlserver
+  else
+    echo "sqlserver container does not exist."
+  fi
+  ;;
+down)
+  # Delete the container if it exists
+  if docker ps -a --format '{{.Names}}' | grep -wq "^sqlserver$"; then
+    docker rm -f sqlserver
+  else
+    echo "sqlserver container does not exist."
+  fi
+  ;;
+*)
+  help
+  exit 1
+  ;;
+esac

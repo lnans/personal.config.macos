@@ -1,0 +1,6 @@
+brew "colima"                       # Colima
+brew "lima-additional-guestagents"  # Lima guest agents
+brew "lazydocker"                   # lazydocker
+brew "docker"                       # Docker CLI
+brew "docker-buildx"                # Docker Buildx
+brew "docker-credential-helper"     # Docker credential helper

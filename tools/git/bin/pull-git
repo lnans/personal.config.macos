@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+baseDir="$HOME/git/perso"
+
+function help {
+  echo "usage: $(basename "$0") <config-json-file>"
+}
+
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+  help
+  exit 0
+fi
+
+if [[ $# -ne 1 ]]; then
+  help
+  exit 1
+fi
+
+configFile="$1"
+
+if [[ ! -f "$configFile" ]]; then
+  echo "error: config file not found: $configFile" >&2
+  exit 1
+fi
+
+mkdir -p "$baseDir"
+
+jq -c '.list[]' "$configFile" | while read -r repo; do
+  url=$(echo "$repo" | jq -r '.url')
+  name=$(echo "$repo" | jq -r '.name')
+  repoDir="$baseDir/$name"
+  if [ ! -d "$repoDir" ]; then
+    git clone "$url" "$repoDir"
+  fi
+done

@@ -1,0 +1,2 @@
+brew "watchman"   # Watchman
+brew "cocoapods"  # CocoaPods

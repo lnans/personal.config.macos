@@ -1,0 +1,2 @@
+config/settings.json -> ~/.claude/settings.json
+config/statusline.sh -> ~/.claude/statusline.sh

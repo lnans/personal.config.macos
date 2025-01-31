@@ -1,0 +1,2 @@
+brew "git-delta"               # delta
+cask "git-credential-manager"  # Git Credential Manager
