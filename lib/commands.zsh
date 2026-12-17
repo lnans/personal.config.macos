@@ -410,7 +410,7 @@ _declare_vscode_dependencies() {
 
 # Prints "tool<TAB>path" for every installed app a tool's casks put in /Applications.
 _dock_candidates() {
-  local tool type name label line token app
+  local tool type name label line tokens token app
   typeset -A cask_tool
   for tool in $(tools_by_category); do
     for type name label line in ${(f)"$(tool_packages "$tool" | tr '\t' '\n')"}; do
@@ -419,14 +419,22 @@ _dock_candidates() {
   done
   (( $#cask_tool )) || return 0
   # The app artifact, or for pkg installers the .app their uninstall deletes.
-  brew info --cask --json=v2 ${(k)cask_tool} 2>/dev/null | jq -r '.casks[] | .token as $t
+  # A renamed cask comes back under its new token: its old ones are kept to find the tool.
+  brew info --cask --json=v2 ${(k)cask_tool} 2>/dev/null | jq -r '.casks[]
+    | ([.token] + (.old_tokens // []) | join(" ")) as $t
     | ([.artifacts[] | select(has("app")) | .app[] | if type == "string" then . else .target end]
        + [.artifacts[] | select(has("uninstall")) | .uninstall[] | .delete? // empty
           | if type == "string" then [.] else . end | .[] | select(test("^/Applications/[^/]+\\.app$"))])
     | .[] | [$t, .] | @tsv' |
-  while IFS=$'\t' read -r token app; do
+  while IFS=$'\t' read -r tokens app; do
+    tool=
+    for token in ${=tokens}; do
+      tool="${cask_tool[$token]}"
+      [[ -n "$tool" ]] && break
+    done
+    [[ -n "$tool" ]] || continue
     [[ "$app" == /* ]] || app="/Applications/${app:t}"
-    [[ -d "$app" ]] && print -r -- "${cask_tool[$token]}"$'\t'"$app"
+    [[ -d "$app" ]] && print -r -- "$tool"$'\t'"$app"
   done | awk -F'\t' -v order="${(j: :)${(f)"$(tools_by_category)"}}" '
     BEGIN { n = split(order, tools, " "); for (i = 1; i <= n; i++) rank[tools[i]] = i }
     !seen[$2]++ { print rank[$1] "\t" $0 }' | sort -n | cut -f2-
@@ -515,7 +523,8 @@ _dock_pick_apps() {
 
   # Apps already in the Dock come first, in Dock order, then the others by category.
   local -a in_dock others options
-  for tool app in ${(f)"$(print -r -- "$candidates" | tr '\t' '\n')"}; do
+  while IFS=$'\t' read -r tool app; do
+    [[ -n "$tool" && "$app" == /*.app ]] || continue
     id="$(_bundle_id "$app")"
     label="$(printf '%-16s %s' "$tool" "${${app:t}%.app}")|$app"
     if [[ -n "$id" ]] && (( ${DOCK_CURRENT_IDS[(Ie)$id]} )); then
@@ -523,7 +532,7 @@ _dock_pick_apps() {
     else
       others+=("$label")
     fi
-  done
+  done <<<"$candidates"
   in_dock=(${in_dock:#})
   options=($in_dock $others)
 
